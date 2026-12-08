@@ -8,13 +8,16 @@ The snapshot covers 6 sessions, 96 trials, 672 timed repetitions and 1 environme
 
 ![Runtime distributions](runtime-distributions.svg)
 
-The distribution plot uses positive raw times from valid trials, on a log axis. It pools configurations within each size and environment. The configuration table keeps sizes, input seeds, loop orders, tile sizes and compiler levels separate.
+The distribution plot uses positive raw times from valid trials, on a log axis. It pools configurations within each size, environment, and timing protocol. The configuration table keeps workload IDs, loop orders, tile sizes and compiler levels separate.
 
-| Environment | Size | Trials | Timings | Failed | Unrankable | Median within-trial IQR / median |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `2b1a77c5` | 64 | 32 | 224 | 0 | 0 | 1.3% |
-| `2b1a77c5` | 128 | 32 | 224 | 0 | 0 | 8.9% |
-| `2b1a77c5` | 256 | 32 | 224 | 0 | 0 | 5.6% |
+| Environment | Workload | Size / seed | Warm-ups / repeats | Trials | Timings | Failed | Unrankable | Median within-trial IQR / median |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `2b1a77c5` | `c8d0dd65` | 64 / 42 | 2 / 7 | 16 | 112 | 0 | 0 | 1.0% |
+| `2b1a77c5` | `e0319cc9` | 64 / 123 | 2 / 7 | 16 | 112 | 0 | 0 | 1.4% |
+| `2b1a77c5` | `ba21e992` | 128 / 42 | 2 / 7 | 16 | 112 | 0 | 0 | 8.7% |
+| `2b1a77c5` | `c6c8e50a` | 128 / 123 | 2 / 7 | 16 | 112 | 0 | 0 | 9.1% |
+| `2b1a77c5` | `3be2e4f9` | 256 / 42 | 2 / 7 | 16 | 112 | 0 | 0 | 6.0% |
+| `2b1a77c5` | `648b06e4` | 256 / 123 | 2 / 7 | 16 | 112 | 0 | 0 | 2.6% |
 
 Statuses: VALID 96
 

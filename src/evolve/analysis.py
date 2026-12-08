@@ -18,11 +18,13 @@ PLANNERS = ("random", "heuristic", "exhaustive")
 def configuration_summaries(trials: list[dict]) -> list[dict]:
     groups = defaultdict(list)
     for row in trials:
-        key = tuple(row[field] for field in ("environment_id", "source_sha256", "size", "input_seed",
-                                             "loop_order", "tile_size", "optimization"))
+        key = tuple(row[field] for field in (
+            "environment_id", "source_sha256", "size", "input_seed", "workload_id",
+            "loop_order", "tile_size", "optimization",
+        ))
         groups[key].append(row)
     summary = []
-    for (env, source, size, seed, order, tile, opt), rows in sorted(
+    for (env, source, size, seed, workload_id, order, tile, opt), rows in sorted(
         groups.items(), key=lambda entry: (entry[0][0], int(entry[0][2]), int(entry[0][3]), entry[0][4:])
     ):
         status = Counter(row["status"] for row in rows)
@@ -30,7 +32,8 @@ def configuration_summaries(trials: list[dict]) -> list[dict]:
         relative_iqrs = [100 * float(row["iqr_ns"]) / float(row["median_ns"])
                          for row in rows if row["iqr_ns"] and row["objective_ns"]]
         summary.append({
-            "environment_id": env, "source_sha256": source, "size": size, "input_seed": seed,
+            "environment_id": env, "source_sha256": source, "workload_id": workload_id,
+            "size": size, "input_seed": seed,
             "loop_order": order,
             "tile_size": tile, "optimization": opt, "trials": len(rows),
             "samples": sum(int(row["samples"]) for row in rows),
@@ -139,8 +142,12 @@ def save_figures(output: Path, manifest: dict, trials: list[dict],
         plt.close(figure)
 
     with plt.rc_context({"svg.hashsalt": "evolve-phase1", "svg.fonttype": "none"}):
+        workloads = {session_id: session["spec"]["workload"]
+                     for session_id, session in manifest["sessions"].items()}
         cohort = {
-            row["trial_id"]: (row["environment_id"], int(row["size"]))
+            row["trial_id"]: (row["environment_id"], int(row["size"]),
+                              workloads[row["session_id"]]["warmups"],
+                              workloads[row["session_id"]]["repeats"])
             for row in trials if row["status"] == "VALID"
         }
         timings = defaultdict(list)
@@ -151,8 +158,15 @@ def save_figures(output: Path, manifest: dict, trials: list[dict],
         fig, ax = plt.subplots(figsize=(8, 4), layout="constrained")
         if timings:
             keys = sorted(timings)
-            labels = [str(size) if len(manifest["environments"]) == 1 else f"{size}\n{env[:8]}"
-                      for env, size in keys]
+            mixed_protocols = len({key[2:] for key in keys}) > 1
+            labels = []
+            for env, size, warmups, repeats in keys:
+                label = str(size)
+                if len(manifest["environments"]) > 1:
+                    label += f"\n{env[:8]}"
+                if mixed_protocols:
+                    label += f"\n{warmups} warm / {repeats} timed"
+                labels.append(label)
             ax.boxplot([timings[key] for key in keys], tick_labels=labels, patch_artist=True,
                        boxprops={"facecolor": "#dbebf6", "edgecolor": "#245b83"},
                        medianprops={"color": "#193853", "linewidth": 1.7})
@@ -208,20 +222,29 @@ def write_report(output: Path, manifest: dict, trials: list[dict], measurements:
         "![Runtime distributions](runtime-distributions.svg)",
         "",
         "The distribution plot uses positive raw times from valid trials, on a log axis. "
-        "It pools configurations within each size and environment. The configuration table keeps "
-        "sizes, input seeds, loop orders, tile sizes and compiler levels separate.",
+        "It pools configurations within each size, environment, and timing protocol. The configuration table keeps "
+        "workload IDs, loop orders, tile sizes and compiler levels separate.",
         "",
-        "| Environment | Size | Trials | Timings | Failed | Unrankable | Median within-trial IQR / median |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Environment | Workload | Size / seed | Warm-ups / repeats | Trials | Timings | Failed "
+        "| Unrankable | Median within-trial IQR / median |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
     ]
-    by_size = defaultdict(list)
+    workloads = {row["workload_id"]: manifest["sessions"][row["session_id"]]["spec"]["workload"]
+                 for row in trials}
+    by_workload = defaultdict(list)
     for row in summary:
-        by_size[row["environment_id"], int(row["size"])].append(row)
-    for (env, size), rows in sorted(by_size.items()):
+        key = (row["environment_id"], int(row["size"]), int(row["input_seed"]), row["workload_id"])
+        by_workload[key].append(row)
+    for (env, size, seed, workload_id), rows in sorted(by_workload.items()):
+        workload = workloads[workload_id]
         spread = [row["median_iqr_pct"] for row in rows if row["median_iqr_pct"] is not None]
         spread_label = f"{median(spread):.1f}%" if spread else "unavailable"
         counts = [sum(row[key] for row in rows) for key in ("trials", "samples", "failed", "unrankable")]
-        report.append(f"| `{env[:8]}` | {size} | " + " | ".join(map(str, counts)) + f" | {spread_label} |")
+        report.append(
+            f"| `{env[:8]}` | `{workload_id[:8]}` | {size} / {seed} | "
+            f"{workload['warmups']} / {workload['repeats']} | "
+            + " | ".join(map(str, counts)) + f" | {spread_label} |"
+        )
     report += [
         "",
         "Statuses: " + (", ".join(f"{key} {count}" for key, count in sorted(statuses.items())) or "none"),
