@@ -53,3 +53,15 @@ The JSON output includes sample count, min, max, median and IQR (inclusive linea
 ### Persist and reopen a session
 
 Add `--db artifacts/experiments.db` to `optimize` to store returned sessions, including failed candidates and runs that stop at a cap or deadline. Use `evolve history --db artifacts/experiments.db` to list IDs, and pass `--session-id` to reopen one session. History opens existing Evolve databases read-only and rejects unrelated schemas. SQLite enables foreign keys and saves trial metadata and measurements in a single transaction. Each record includes the effective workload, candidate, phase, timestamps, compiler flags, input and planner seeds, protocol version, and source digest when available. A checkout revision can identify a committed tree. The digest identifies the actual C sources used, including edits in a working tree.
+
+### Collect and export a benchmark dataset
+
+```sh
+PYTHONPATH=src python3 -m evolve collect --spec configs/matmul.json \
+  --sizes 64 128 256 --seeds 42 123 --timeout 60 \
+  --db artifacts/phase1.db --out artifacts/phase1-snapshot
+```
+
+`collect` runs an exhaustive session per size and input seed and saves each finished session to SQLite. The CLI and manifest report planned, attempted, and rankable evaluations for the grid and each session. Attempted evaluations include failures. When the grid has zero attempts, `collect` exits with an error and keeps the stopped sessions in SQLite.
+
+The output directory contains `trials.csv`, `measurements.csv`, and `manifest.json`. Join the tables by `trial_id`. Empty objective cells represent failed or unrankable trials. The manifest records the session and environment metadata and SHA-256 checksums for both tables. Use `evolve export --db ... --out ...` to export existing sessions from a read-only database, optionally selecting them with repeated `--session-id` flags.
