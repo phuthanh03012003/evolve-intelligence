@@ -121,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(f"output directory already exists: {args.out}")
             if args.command == "export" and not args.db.is_file():
                 raise ValueError(f"database not found: {args.db}")
-            with open_store(args.db) as store:
+            with open_store(args.db, read_only=args.command == "export") as store:
                 if args.command == "collect":
                     ids = collect_grid(store, ExperimentSpec.load(args.spec), args.sizes,
                                        args.seeds, cc=args.cc, timeout=args.timeout)
@@ -129,7 +129,8 @@ def main(argv: list[str] | None = None) -> int:
                     ids = args.session_id or store.session_ids()
                 manifest = export_snapshot(store, ids, args.out)
             print(json.dumps({"snapshot_id": manifest["snapshot_id"],
-                              "session_ids": manifest["session_ids"]}, indent=2))
+                              "session_ids": manifest["session_ids"],
+                              "coverage": manifest["coverage"]}, indent=2))
         except (OSError, ValueError, sqlite3.Error) as exc:
             print(f"evolve: {exc}", file=sys.stderr)
             return 1
@@ -138,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if not args.db.is_file():
                 raise ValueError(f"database not found: {args.db}")
-            with open_store(args.db) as store:
+            with open_store(args.db, read_only=True) as store:
                 result = store.load(args.session_id) if args.session_id else {
                     "session_ids": store.session_ids()
                 }
