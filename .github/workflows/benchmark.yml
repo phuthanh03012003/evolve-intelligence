@@ -1,0 +1,42 @@
+name: Benchmark correctness
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ['3.11', '3.14']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run unit and integration tests
+        run: |
+          cc --version
+          PYTHONPATH=src python -m unittest discover -s tests -v
+      - name: Build and test the installed wheel outside the checkout
+        run: |
+          smoke=$(mktemp -d)
+          python -m pip wheel --no-deps --wheel-dir "$smoke" .
+          python -m venv "$smoke/venv"
+          "$smoke/venv/bin/python" -m pip install --no-deps "$smoke"/*.whl
+          cd "$smoke"
+          "$smoke/venv/bin/evolve" benchmark --size 17 --warmups 1 --repeats 2 --out smoke.csv
+          "$smoke/venv/bin/python" - <<'PY'
+          import csv
+          with open("smoke.csv", newline="", encoding="utf-8") as stream:
+              rows = list(csv.DictReader(stream))
+          assert len(rows) == 4
+          assert [row["variant"] for row in rows] == [
+              "candidate_ikj", "reference_ijk", "reference_ijk", "candidate_ikj",
+          ]
+          assert all(row["status"] == "VALID" and int(row["runtime_ns"]) >= 0 for row in rows)
+          PY
