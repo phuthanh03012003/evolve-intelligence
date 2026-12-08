@@ -1,0 +1,8 @@
+{
+  "workload": {"size": 128, "seed": 42, "warmups": 2, "repeats": 7},
+  "search_space": {
+    "loop_orders": ["ijk", "ikj", "jik", "jki", "kij", "kji"],
+    "tile_sizes": [null, 16, 32],
+    "optimizations": ["-O2", "-O3"]
+  }
+}
