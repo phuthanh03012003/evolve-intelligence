@@ -67,11 +67,21 @@ def export_snapshot(store: Store, session_ids, destination: Path) -> dict:
     environments = {}
     trial_rows = []
     measurements = []
+    session_coverage = {}
     for session_id in dict.fromkeys(session_ids):
         session = store.load(session_id)
         selection, baseline, confirmation = (session.pop(key)
                                               for key in ("selection", "baseline", "confirmation"))
         sessions[session_id] = session
+        workload = session["spec"]["workload"]
+        session_coverage[session_id] = {
+            "size": workload["size"],
+            "input_seed": workload["seed"],
+            "planned_evaluations": len(session["spec"]["candidates"]),
+            "attempted_evaluations": len(selection),
+            "rankable_evaluations": sum(trial["objective_ns"] is not None for trial in selection),
+            "stop_reason": session["stop_reason"],
+        }
         for trial in [baseline, *selection, *confirmation]:
             if trial is None:
                 continue
@@ -91,6 +101,19 @@ def export_snapshot(store: Store, session_ids, destination: Path) -> dict:
                                 for sample in trial["measurements"])
     if not sessions:
         raise ValueError("a snapshot requires at least one session")
+    if not trial_rows:
+        raise ValueError("no trials were attempted; no snapshot was published")
+
+    planned = sum(item["planned_evaluations"] for item in session_coverage.values())
+    attempted = sum(item["attempted_evaluations"] for item in session_coverage.values())
+    coverage = {
+        "status": "complete" if attempted == planned else "partial",
+        "planned_evaluations": planned,
+        "attempted_evaluations": attempted,
+        "rankable_evaluations": sum(item["rankable_evaluations"]
+                                    for item in session_coverage.values()),
+        "sessions": session_coverage,
+    }
 
     with new_directory(destination) as stage:
         files = {
@@ -104,6 +127,7 @@ def export_snapshot(store: Store, session_ids, destination: Path) -> dict:
             "session_ids": list(sessions),
             "sessions": sessions,
             "environments": environments,
+            "coverage": coverage,
             "files": files,
         }
         manifest["snapshot_id"] = stable_id(manifest)
