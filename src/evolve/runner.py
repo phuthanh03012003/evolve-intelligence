@@ -2,14 +2,19 @@
 
 import csv
 from dataclasses import dataclass
+from enum import StrEnum
 import hashlib
 from pathlib import Path
 import platform
 import shutil
+from statistics import median
 import subprocess
 import sys
 import tempfile
+from time import monotonic
+from typing import Callable
 
+from .config import CandidateConfig, LOOP_ORDERS
 from .domain import Budget, Candidate, Measurement, TrialResult, WorkloadSpec
 
 
@@ -25,15 +30,61 @@ class PairedRun:
     metadata: dict[str, int | str]
 
 
+class TrialStatus(StrEnum):
+    VALID = "VALID"
+    INCORRECT = "INCORRECT"
+    BUILD_ERROR = "BUILD_ERROR"
+    TIMEOUT = "TIMEOUT"
+    CRASH = "CRASH"
+    INVALID_OUTPUT = "INVALID_OUTPUT"
+    RESOURCE_LIMIT = "RESOURCE_LIMIT"
+
+
+@dataclass(frozen=True)
+class TrialOutcome:
+    candidate: CandidateConfig
+    workload: WorkloadSpec
+    status: TrialStatus
+    stage: str
+    environment: dict[str, str | None]
+    measurements: tuple[Measurement, ...] = ()
+    diagnostic: str | None = None
+
+    @property
+    def objective_ns(self) -> int | float | None:
+        if self.status != TrialStatus.VALID or not self.measurements:
+            return None
+        duration = median(sample.runtime_ns for sample in self.measurements)
+        return duration if duration > 0 else None
+
+
+class CommandError(ValueError):
+    def __init__(self, stage: str, message: str, returncode: int | None = None):
+        super().__init__(message)
+        self.stage = stage
+        self.returncode = returncode
+
+
 def run_command(command: list[str], timeout: float, stage: str) -> str:
+    if timeout <= 0:
+        raise CommandError(stage, f"{stage} timed out before launch")
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        raise ValueError(f"{stage} timed out after {timeout:g} seconds") from exc
+        raise CommandError(stage, f"{stage} timed out after {timeout:g} seconds") from exc
     if result.returncode != 0:
         detail = result.stderr.strip() or f"exit status {result.returncode}"
-        raise ValueError(f"{stage} failed: {detail}")
+        raise CommandError(stage, f"{stage} failed: {detail}", result.returncode)
     return result.stdout
+
+
+def snapshot_sources(build: Path) -> str:
+    source_hash = hashlib.sha256()
+    for name in (*SOURCES, "matmul.h"):
+        source = (KERNEL_DIR / name).read_bytes()
+        source_hash.update(name.encode() + b"\0" + source + b"\0")
+        (build / name).write_bytes(source)
+    return source_hash.hexdigest()
 
 
 def parse_trials(stdout: str, workload: WorkloadSpec) -> tuple[TrialResult, ...]:
@@ -82,11 +133,7 @@ def run_paired(workload: WorkloadSpec, budget: Budget, *, cc: str = "cc") -> Pai
     # Build from the same source snapshot that the CSV identifies.
     with tempfile.TemporaryDirectory(prefix="evolve-") as directory:
         build = Path(directory)
-        source_hash = hashlib.sha256()
-        for name in (*SOURCES, "matmul.h"):
-            source = (KERNEL_DIR / name).read_bytes()
-            source_hash.update(name.encode() + b"\0" + source + b"\0")
-            (build / name).write_bytes(source)
+        source_hash = snapshot_sources(build)
         executable = build / "matmul"
         run_command(
             [compiler, *COMPILE_FLAGS, *(str(build / name) for name in SOURCES),
@@ -114,6 +161,109 @@ def run_paired(workload: WorkloadSpec, budget: Budget, *, cc: str = "cc") -> Pai
         "compiler": compiler,
         "compiler_version": compiler_version,
         "compiler_flags": " ".join(COMPILE_FLAGS),
-        "source_sha256": source_hash.hexdigest(),
+        "source_sha256": source_hash,
     }
     return PairedRun(trials, metadata)
+
+
+def run_candidate(
+    workload: WorkloadSpec,
+    candidate: CandidateConfig,
+    *,
+    cc: str = "cc",
+    remaining: Callable[[], float] | None = None,
+) -> TrialOutcome:
+    """Evaluate one candidate against the separately compiled trusted reference."""
+    return _run_single(workload, candidate, cc, remaining, "candidate")
+
+
+def run_baseline(
+    workload: WorkloadSpec,
+    *,
+    cc: str = "cc",
+    remaining: Callable[[], float] | None = None,
+) -> TrialOutcome:
+    """Measure the trusted reference explicitly under the single-kernel protocol."""
+    return _run_single(workload, CandidateConfig("ijk"), cc, remaining, "baseline")
+
+
+def _run_single(workload, candidate, cc, remaining, role) -> TrialOutcome:
+    if remaining is None:
+        deadline = monotonic() + Budget.max_wall_s
+
+        def remaining():
+            return deadline - monotonic()
+
+    candidate_flags = tuple(
+        candidate.optimization if flag == "-O3" else flag for flag in COMPILE_FLAGS
+    ) + (
+        f"-DEVOLVE_LOOP_ORDER={LOOP_ORDERS.index(candidate.loop_order)}",
+        f"-DEVOLVE_TILE_SIZE={candidate.tile_size or 0}",
+    )
+    environment = {
+        "cpu": platform.processor() or platform.machine(),
+        "machine": platform.machine(),
+        "os": platform.platform(),
+        "compiler": None,
+        "requested_compiler": cc,
+        "compiler_version": None,
+        "source_sha256": None,
+        "reference_flags": " ".join(COMPILE_FLAGS),
+        "candidate_flags": " ".join(candidate_flags),
+    }
+    stage = "build"
+    try:
+        with tempfile.TemporaryDirectory(prefix="evolve-") as directory:
+            build = Path(directory)
+            environment["source_sha256"] = snapshot_sources(build)
+            compiler = shutil.which(cc)
+            if compiler is None:
+                raise ValueError(f"C compiler not found: {cc}")
+            environment["compiler"] = compiler
+            version = run_command([compiler, "--version"], remaining(), stage)
+            environment["compiler_version"] = version.partition("\n")[0]
+            objects = []
+            for source in SOURCES:
+                flags = candidate_flags if source == "candidate.c" else COMPILE_FLAGS
+                target = build / f"{Path(source).stem}.o"
+                run_command([compiler, *flags, "-c", str(build / source), "-o", str(target)],
+                            remaining(), stage)
+                objects.append(str(target))
+            executable = build / "matmul"
+            run_command([compiler, *objects, "-lm", "-o", str(executable)], remaining(), stage)
+            stage = "benchmark"
+            stdout = run_command(
+                [str(executable), str(workload.size), str(workload.seed), str(workload.warmups),
+                 str(workload.repeats), role],
+                remaining(),
+                stage,
+            )
+            stage = "output"
+            rows = list(csv.reader(stdout.splitlines(), strict=True))
+            if len(rows) != workload.repeats:
+                raise ValueError("benchmark returned an unexpected number of measurements")
+            measurements = []
+            for index, row in enumerate(rows, start=1):
+                if len(row) != 4 or row[:3] != [str(index), "1", role]:
+                    raise ValueError("benchmark returned an unexpected measurement sequence")
+                if not row[3].isascii() or not row[3].isdigit():
+                    raise ValueError("benchmark returned an invalid runtime")
+                measurements.append(Measurement(index, 1, int(row[3])))
+    except CommandError as exc:
+        if exc.returncode is None:
+            status = TrialStatus.TIMEOUT
+        elif stage == "build":
+            status = TrialStatus.BUILD_ERROR
+        else:
+            status = {20: TrialStatus.INCORRECT, 21: TrialStatus.RESOURCE_LIMIT}.get(
+                exc.returncode, TrialStatus.CRASH
+            )
+        return TrialOutcome(candidate, workload, status, stage, environment, diagnostic=str(exc)[:2048])
+    except (OSError, ValueError, csv.Error) as exc:
+        status = {
+            "build": TrialStatus.BUILD_ERROR,
+            "benchmark": TrialStatus.CRASH,
+            "output": TrialStatus.INVALID_OUTPUT,
+        }[stage]
+        return TrialOutcome(candidate, workload, status, stage, environment, diagnostic=str(exc)[:2048])
+    return TrialOutcome(candidate, workload, TrialStatus.VALID, "complete", environment, tuple(measurements))

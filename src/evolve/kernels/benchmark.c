@@ -67,10 +67,11 @@ static int run(matmul_fn kernel, const char *variant, size_t n, const double *a,
 
 int main(int argc, char **argv) {
     unsigned long n, seed, warmups, repeats;
-    if (argc != 5 || !parse_unsigned(argv[1], 2048, &n) || n == 0 ||
+    if ((argc != 5 && argc != 6) || !parse_unsigned(argv[1], 2048, &n) || n == 0 ||
         !parse_unsigned(argv[2], UINT32_MAX, &seed) ||
         !parse_unsigned(argv[3], 100, &warmups) ||
-        !parse_unsigned(argv[4], 100, &repeats) || repeats == 0) {
+        !parse_unsigned(argv[4], 100, &repeats) || repeats == 0 ||
+        (argc == 6 && strcmp(argv[5], "candidate") && strcmp(argv[5], "baseline"))) {
         fputs("Expected: size (1..2048), uint32 seed, warmups (0..100), repeats (1..100)\n",
               stderr);
         return EXIT_FAILURE;
@@ -80,7 +81,7 @@ int main(int argc, char **argv) {
     double *storage = calloc(4 * count, sizeof(*storage));
     if (!storage) {
         perror("calloc");
-        return EXIT_FAILURE;
+        return 21;
     }
     double *a = storage;
     double *b = a + count;
@@ -92,6 +93,20 @@ int main(int argc, char **argv) {
         b[i] = sample(&state);
     }
     matmul_reference(n, a, b, expected);
+
+    if (argc == 6) {
+        int baseline = strcmp(argv[5], "baseline") == 0;
+        matmul_fn kernel = baseline ? matmul_reference : matmul_candidate;
+        const char *variant = baseline ? "baseline" : "candidate";
+        int valid = run(kernel, variant, n, a, b, output, expected, 0, 0, 0);
+        for (unsigned long i = 0; valid && i < warmups + repeats; ++i) {
+            int timed = i >= warmups;
+            valid = run(kernel, variant, n, a, b, output, expected,
+                        timed ? i - warmups + 1 : 0, timed, 1);
+        }
+        free(storage);
+        return valid ? EXIT_SUCCESS : 20;
+    }
 
     const matmul_fn kernels[] = {matmul_reference, matmul_candidate};
     const char *variants[] = {"reference_ijk", "candidate_ikj"};
