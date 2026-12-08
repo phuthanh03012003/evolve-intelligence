@@ -31,7 +31,8 @@ class SearchTests(unittest.TestCase):
             return run_session(self.spec, Budget(2), planner_name=name, planner_seed=19,
                                evaluate=valid)
         first, second = run("random"), run("random")
-        self.assertEqual(first.trials, second.trials)
+        self.assertEqual([trial.candidate for trial in first.trials],
+                         [trial.candidate for trial in second.trials])
         self.assertEqual(len({trial.candidate for trial in first.trials}), 2)
         heuristic = run("heuristic")
         self.assertEqual(heuristic.trials[0].candidate, CandidateConfig("ikj", 32))

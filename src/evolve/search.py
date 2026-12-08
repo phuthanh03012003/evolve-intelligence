@@ -1,13 +1,15 @@
 """Search a finite candidate space under one monotonic session deadline."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 import random
 from time import monotonic
 from typing import Protocol
+from uuid import uuid4
 
 from .config import CandidateConfig, ExperimentSpec
 from .domain import Budget
+from .provenance import PROTOCOL, SCHEMA_VERSION, code_revision, environment_fields, stable_id, utc_now
 from .runner import TrialOutcome, run_baseline, run_candidate
 
 
@@ -68,6 +70,10 @@ def ranked(trials: tuple[TrialOutcome, ...]) -> list[TrialOutcome]:
 
 @dataclass(frozen=True)
 class SearchSession:
+    session_id: str
+    started_at: str
+    finished_at: str
+    revision: str | None
     spec: ExperimentSpec
     planner_name: str
     planner_seed: int
@@ -85,9 +91,16 @@ class SearchSession:
         return len(self.trials) == len(self.spec.candidates)
 
     def to_document(self) -> dict:
-        def describe(trial):
+        workload_id = stable_id(asdict(self.spec.workload))
+
+        def describe(trial, phase, position):
             return {
                 **asdict(trial),
+                "session_id": self.session_id,
+                "phase": phase,
+                "position": position,
+                "workload_id": workload_id,
+                "environment_id": stable_id(environment_fields(trial.environment)),
                 "config_id": trial.candidate.config_id,
                 "summary": asdict(trial.summary),
                 "objective_ns": trial.objective_ns,
@@ -96,6 +109,12 @@ class SearchSession:
         selection = ranked(self.trials)
         confirmed = ranked(self.confirmation)
         return {
+            "schema_version": SCHEMA_VERSION,
+            "protocol": PROTOCOL,
+            "session_id": self.session_id,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "code_revision": self.revision,
             "spec": asdict(self.spec),
             "planner": self.planner_name,
             "planner_seed": self.planner_seed,
@@ -111,9 +130,11 @@ class SearchSession:
             ),
             "best_config_id": selection[0].candidate.config_id if selection else None,
             "confirmed_best_config_id": confirmed[0].candidate.config_id if confirmed else None,
-            "selection": [describe(trial) for trial in self.trials],
-            "baseline": describe(self.baseline) if self.baseline else None,
-            "confirmation": [describe(trial) for trial in self.confirmation],
+            "selection": [describe(trial, "selection", i)
+                          for i, trial in enumerate(self.trials, 1)],
+            "baseline": describe(self.baseline, "baseline", 1) if self.baseline else None,
+            "confirmation": [describe(trial, "confirmation", i)
+                             for i, trial in enumerate(self.confirmation, 1)],
         }
 
 
@@ -135,9 +156,19 @@ def run_session(
         raise ValueError("confirm must be a nonnegative integer")
     started = clock()
     deadline = started + budget.max_wall_s
+    session_id = uuid4().hex
+    started_at = utc_now()
 
     def remaining():
         return deadline - clock()
+
+    revision = code_revision(remaining())
+
+    def record(phase, position, evaluator, *args):
+        trial_started_at = utc_now()
+        trial = evaluator(spec.workload, *args, cc=cc, remaining=remaining)
+        return replace(trial, trial_id=f"{session_id}:{phase}:{position}",
+                       started_at=trial_started_at, finished_at=utc_now())
 
     if planner is None:
         planner = make_planner(planner_name, spec, planner_seed)
@@ -146,7 +177,7 @@ def run_session(
     trials = []
     confirmation = []
     baseline_result = (
-        evaluate_baseline(spec.workload, cc=cc, remaining=remaining)
+        record("baseline", 1, evaluate_baseline)
         if baseline and remaining() > 0 else None
     )
     while True:
@@ -170,13 +201,14 @@ def run_session(
             stop = StopReason.DEADLINE
             break
         seen.add(candidate.config_id)
-        trial = evaluate(spec.workload, candidate, cc=cc, remaining=remaining)
+        trial = record("selection", len(trials) + 1, evaluate, candidate)
         trials.append(trial)
         planner.tell(trial)
 
     for finalist in ranked(tuple(trials))[:confirm]:
         if remaining() <= 0:
             break
-        confirmation.append(evaluate(spec.workload, finalist.candidate, cc=cc, remaining=remaining))
-    return SearchSession(spec, planner_name, planner_seed, budget, baseline, confirm, stop,
-                         clock() - started, tuple(trials), baseline_result, tuple(confirmation))
+        confirmation.append(record("confirmation", len(confirmation) + 1, evaluate, finalist.candidate))
+    return SearchSession(session_id, started_at, utc_now(), revision, spec, planner_name,
+                         planner_seed, budget, baseline, confirm, stop, clock() - started,
+                         tuple(trials), baseline_result, tuple(confirmation))

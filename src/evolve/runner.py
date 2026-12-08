@@ -16,6 +16,7 @@ from typing import Callable
 
 from .config import CandidateConfig, LOOP_ORDERS
 from .domain import Budget, Candidate, Measurement, TrialResult, WorkloadSpec
+from .provenance import environment_limits
 
 
 KERNEL_DIR = Path(__file__).with_name("kernels")
@@ -46,9 +47,12 @@ class TrialOutcome:
     workload: WorkloadSpec
     status: TrialStatus
     stage: str
-    environment: dict[str, str | None]
+    environment: dict[str, str | int | None]
     measurements: tuple[Measurement, ...] = ()
     diagnostic: str | None = None
+    trial_id: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
 
     @property
     def summary(self) -> "RuntimeSummary":
@@ -125,10 +129,10 @@ def parse_trials(stdout: str, workload: WorkloadSpec) -> tuple[TrialResult, ...]
     return tuple(TrialResult(kernel, tuple(samples)) for kernel, samples in measurements.items())
 
 
-def cpu_model() -> str:
+def cpu_model(timeout: float = 2) -> str:
     if sys.platform == "darwin":
         try:
-            return run_command(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], 2, "CPU lookup").strip()
+            return run_command(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], timeout, "CPU lookup").strip()
         except (OSError, ValueError):
             pass
     if sys.platform.startswith("linux"):
@@ -222,7 +226,8 @@ def _run_single(workload, candidate, cc, remaining, role) -> TrialOutcome:
         f"-DEVOLVE_TILE_SIZE={candidate.tile_size or 0}",
     )
     environment = {
-        "cpu": platform.processor() or platform.machine(),
+        **environment_limits(),
+        "cpu": cpu_model(min(remaining(), 2)),
         "machine": platform.machine(),
         "os": platform.platform(),
         "compiler": None,
