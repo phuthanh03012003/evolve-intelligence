@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "evolve-intelligence"
+version = "0.1.0.dev0"
+description = "Reproducible experiments in CPU autotuning"
+requires-python = ">=3.11"
+
+[project.scripts]
+evolve = "evolve.cli:main"
+
+[tool.setuptools.package-data]
+evolve = ["kernels/*.c", "kernels/*.h"]
