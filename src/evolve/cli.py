@@ -2,13 +2,16 @@
 
 import argparse
 import csv
+import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 
 from . import runner
+from .config import ExperimentSpec
 from .domain import Budget, Candidate, TrialResult, WorkloadSpec
+from .search import run_session
 
 
 MEASUREMENT_FIELDS = ("repetition", "order", "variant", "runtime_ns")
@@ -63,7 +66,30 @@ def main(argv: list[str] | None = None) -> int:
     matmul.add_argument("--timeout", type=float, default=Budget.max_wall_s,
                         help="benchmark timeout in seconds")
     matmul.add_argument("--out", type=Path, default=Path("artifacts/matmul.csv"))
+    optimize = commands.add_parser("optimize", help="search the candidates in a JSON spec")
+    optimize.add_argument("--spec", required=True, type=Path)
+    optimize.add_argument("--planner", choices=("random", "heuristic", "exhaustive"),
+                          default="random")
+    optimize.add_argument("--planner-seed", type=int, default=42)
+    optimize.add_argument("--max-evaluations", type=int, default=10)
+    optimize.add_argument("--timeout", type=float, default=Budget.max_wall_s)
+    optimize.add_argument("--cc", default="cc")
+    optimize.add_argument("--baseline", action="store_true")
+    optimize.add_argument("--confirm", type=int, default=2)
     args = parser.parse_args(argv)
+    if args.command == "optimize":
+        try:
+            experiment = ExperimentSpec.load(args.spec)
+            budget = Budget(args.max_evaluations, args.timeout)
+            session = run_session(
+                experiment, budget, planner_name=args.planner, planner_seed=args.planner_seed,
+                cc=args.cc, baseline=args.baseline, confirm=args.confirm,
+            )
+            print(json.dumps(session.to_document(), indent=2))
+        except (OSError, ValueError) as exc:
+            print(f"evolve: {exc}", file=sys.stderr)
+            return 1
+        return 0
     try:
         workload = WorkloadSpec(size=args.size, seed=args.seed, warmups=args.warmups,
                                 repeats=args.repeats)

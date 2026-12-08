@@ -34,3 +34,18 @@ The first comparison measures two hand-written kernels under one protocol. To ju
 ```sh
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
+
+## Search configurations
+
+```sh
+PYTHONPATH=src python3 -m evolve optimize --spec configs/matmul.json \
+  --planner random --planner-seed 7 --max-evaluations 6 --timeout 30 --baseline
+```
+
+The JSON spec separates the workload (including its input seed) from the candidate space. Use `null` for untiled kernels. All six loop orders support the untiled case, and `ikj` also supports positive tile sizes. The candidate compiler level can be `-O0` through `-O3`. The trusted reference uses fixed flags.
+
+The random planner samples without replacement. The heuristic tries `ikj` first, prefers tiles near `min(size, 32)` (three 32-square double-precision tiles occupy 24 KiB), and then prefers higher compiler optimization. Canonical configuration IDs break ties. Exhaustive search follows the stable specification order. Use the same spec and evaluation cap when comparing planners. `exhaustive_complete` distinguishes a full sweep from a capped run.
+
+Each attempted candidate, including a failure, uses one evaluation slot. A monotonic deadline includes planner setup, source snapshots, compilation, executable runs and cleanup. Blocking compiler and benchmark calls receive the remaining time. Output serialization occurs after the session. The optional baseline and up to two finalist confirmations (set with `--confirm`) share the deadline and have separate output records. Selection slots count selection attempts only.
+
+The JSON output includes sample count, min, max, median and IQR (inclusive linear-interpolation quartiles, available with at least two samples). A zero timing is retained and counted as below timer resolution. A trial with a zero sample or an execution failure is excluded from ranking. Confirmation reruns the selected finalists using the same workload protocol and reports its ranking independently.

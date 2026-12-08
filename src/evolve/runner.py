@@ -7,7 +7,7 @@ import hashlib
 from pathlib import Path
 import platform
 import shutil
-from statistics import median
+from statistics import median, quantiles
 import subprocess
 import sys
 import tempfile
@@ -51,11 +51,32 @@ class TrialOutcome:
     diagnostic: str | None = None
 
     @property
+    def summary(self) -> "RuntimeSummary":
+        durations = [sample.runtime_ns for sample in self.measurements]
+        if not durations:
+            return RuntimeSummary(0, None, None, None, None, 0)
+        quartiles = quantiles(durations, n=4, method="inclusive") if len(durations) > 1 else None
+        return RuntimeSummary(
+            len(durations), median(durations), min(durations), max(durations),
+            quartiles[2] - quartiles[0] if quartiles else None, durations.count(0),
+        )
+
+    @property
     def objective_ns(self) -> int | float | None:
-        if self.status != TrialStatus.VALID or not self.measurements:
+        summary = self.summary
+        if self.status != TrialStatus.VALID or summary.below_resolution:
             return None
-        duration = median(sample.runtime_ns for sample in self.measurements)
-        return duration if duration > 0 else None
+        return summary.median_ns
+
+
+@dataclass(frozen=True)
+class RuntimeSummary:
+    samples: int
+    median_ns: int | float | None
+    min_ns: int | None
+    max_ns: int | None
+    iqr_ns: float | None
+    below_resolution: int
 
 
 class CommandError(ValueError):
