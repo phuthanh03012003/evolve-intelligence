@@ -10,22 +10,22 @@ from .provenance import SCHEMA_VERSION, environment_fields, stable_id
 from .search import SearchSession
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS workloads (
+CREATE TABLE workloads (
     id TEXT PRIMARY KEY, settings TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS candidates (
+CREATE TABLE candidates (
     id TEXT PRIMARY KEY, settings TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS environments (
+CREATE TABLE environments (
     id TEXT PRIMARY KEY, settings TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS sessions (
+CREATE TABLE sessions (
     id TEXT PRIMARY KEY,
     workload_id TEXT NOT NULL REFERENCES workloads(id),
     started_at TEXT NOT NULL,
     manifest TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS trials (
+CREATE TABLE trials (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id),
     candidate_id TEXT NOT NULL REFERENCES candidates(id),
@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS trials (
     details TEXT NOT NULL,
     UNIQUE (session_id, phase, position)
 );
-CREATE TABLE IF NOT EXISTS measurements (
+CREATE TABLE measurements (
     trial_id TEXT NOT NULL REFERENCES trials(id),
     repetition INTEGER NOT NULL CHECK (repetition > 0),
     run_order INTEGER NOT NULL CHECK (run_order > 0),
@@ -45,18 +45,45 @@ CREATE TABLE IF NOT EXISTS measurements (
 );
 """
 
+_TABLE_DEFINITIONS = tuple(statement.strip() for statement in SCHEMA.split(";") if statement.strip())
+_EXPECTED_TABLES = {statement.split()[2]: " ".join(statement.split())
+                    for statement in _TABLE_DEFINITIONS}
+
+
+def _validate_schema(connection: sqlite3.Connection, *, initialize: bool = False) -> None:
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if version == 0 and initialize:
+        has_schema = connection.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+        application_id = connection.execute("PRAGMA application_id").fetchone()[0]
+        if has_schema or application_id:
+            raise ValueError("unrecognized Evolve database schema")
+        for statement in _TABLE_DEFINITIONS:
+            connection.execute(statement)
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        return
+    if version != SCHEMA_VERSION:
+        raise ValueError(f"unsupported Evolve database schema version: {version}")
+    actual = dict(connection.execute("SELECT name, sql FROM sqlite_schema WHERE type = 'table'"))
+    if any(" ".join(actual.get(name, "").split()) != expected
+           for name, expected in _EXPECTED_TABLES.items()):
+        raise ValueError("unrecognized Evolve database schema")
+
 
 @contextmanager
-def open_store(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path)
+def open_store(path: Path, *, read_only: bool = False):
+    if read_only:
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(path)
     try:
         connection.execute("PRAGMA foreign_keys = ON")
-        version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0:
-            connection.executescript(f"BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;")
-        elif version != SCHEMA_VERSION:
-            raise ValueError(f"unsupported database schema version: {version}")
+        if read_only:
+            _validate_schema(connection)
+        else:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                _validate_schema(connection, initialize=True)
         yield Store(connection)
     finally:
         connection.close()

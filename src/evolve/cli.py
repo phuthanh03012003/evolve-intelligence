@@ -87,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if not args.db.is_file():
                 raise ValueError(f"database not found: {args.db}")
-            with open_store(args.db) as store:
+            with open_store(args.db, read_only=True) as store:
                 result = store.load(args.session_id) if args.session_id else {
                     "session_ids": store.session_ids()
                 }
