@@ -65,3 +65,14 @@ PYTHONPATH=src python3 -m evolve collect --spec configs/matmul.json \
 `collect` runs an exhaustive session per size and input seed and saves each finished session to SQLite. The CLI and manifest report planned, attempted, and rankable evaluations for the grid and each session. Attempted evaluations include failures. When the grid has zero attempts, `collect` exits with an error and keeps the stopped sessions in SQLite.
 
 The output directory contains `trials.csv`, `measurements.csv`, and `manifest.json`. Join the tables by `trial_id`. Empty objective cells represent failed or unrankable trials. The manifest records the session and environment metadata and SHA-256 checksums for both tables. Use `evolve export --db ... --out ...` to export existing sessions from a read-only database, optionally selecting them with repeated `--session-id` flags.
+
+### Reproduce the Phase 1 analysis
+
+The [Phase 1 report](reports/phase1-analysis/report.md) analyzes the checked-in
+[snapshot](reports/phase1-snapshot/manifest.json). Regenerate the tables, figures and
+held-out-size proposal in a new output directory:
+
+```sh
+python -m pip install -e '.[analysis]'
+evolve analyze --snapshot reports/phase1-snapshot --out artifacts/phase1-analysis
+```

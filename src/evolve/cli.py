@@ -95,7 +95,26 @@ def main(argv: list[str] | None = None) -> int:
     export.add_argument("--db", required=True, type=Path)
     export.add_argument("--session-id", action="append")
     export.add_argument("--out", required=True, type=Path)
+    analysis = commands.add_parser("analyze", help="replay and plot a verified snapshot")
+    analysis.add_argument("--snapshot", required=True, type=Path)
+    analysis.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
+    if args.command == "analyze":
+        from .analysis import analyze
+
+        try:
+            analyze(args.snapshot, args.out)
+        except ModuleNotFoundError as exc:
+            if exc.name != "matplotlib":
+                raise
+            print("evolve: install plotting dependencies with pip install '.[analysis]'",
+                  file=sys.stderr)
+            return 1
+        except (OSError, ValueError) as exc:
+            print(f"evolve: {exc}", file=sys.stderr)
+            return 1
+        print(f"Wrote analysis to {args.out}")
+        return 0
     if args.command in {"collect", "export"}:
         try:
             if args.out.exists() or args.out.is_symlink():
