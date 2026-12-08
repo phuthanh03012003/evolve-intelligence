@@ -5,6 +5,7 @@ import csv
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 
@@ -12,6 +13,7 @@ from . import runner
 from .config import ExperimentSpec
 from .domain import Budget, Candidate, TrialResult, WorkloadSpec
 from .search import run_session
+from .store import open_store
 
 
 MEASUREMENT_FIELDS = ("repetition", "order", "variant", "runtime_ns")
@@ -76,7 +78,24 @@ def main(argv: list[str] | None = None) -> int:
     optimize.add_argument("--cc", default="cc")
     optimize.add_argument("--baseline", action="store_true")
     optimize.add_argument("--confirm", type=int, default=2)
+    optimize.add_argument("--db", type=Path, help="save the complete session to SQLite")
+    history = commands.add_parser("history", help="read sessions from a benchmark database")
+    history.add_argument("--db", required=True, type=Path)
+    history.add_argument("--session-id")
     args = parser.parse_args(argv)
+    if args.command == "history":
+        try:
+            if not args.db.is_file():
+                raise ValueError(f"database not found: {args.db}")
+            with open_store(args.db, read_only=True) as store:
+                result = store.load(args.session_id) if args.session_id else {
+                    "session_ids": store.session_ids()
+                }
+            print(json.dumps(result, indent=2))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            print(f"evolve: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.command == "optimize":
         try:
             experiment = ExperimentSpec.load(args.spec)
@@ -85,8 +104,11 @@ def main(argv: list[str] | None = None) -> int:
                 experiment, budget, planner_name=args.planner, planner_seed=args.planner_seed,
                 cc=args.cc, baseline=args.baseline, confirm=args.confirm,
             )
+            if args.db:
+                with open_store(args.db) as store:
+                    store.save(session)
             print(json.dumps(session.to_document(), indent=2))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             print(f"evolve: {exc}", file=sys.stderr)
             return 1
         return 0
