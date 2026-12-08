@@ -13,6 +13,7 @@ from . import runner
 from .config import ExperimentSpec
 from .domain import Budget, Candidate, TrialResult, WorkloadSpec
 from .search import run_session
+from .snapshot import collect_grid, export_snapshot
 from .store import open_store
 
 
@@ -82,7 +83,38 @@ def main(argv: list[str] | None = None) -> int:
     history = commands.add_parser("history", help="read sessions from a benchmark database")
     history.add_argument("--db", required=True, type=Path)
     history.add_argument("--session-id")
+    collect = commands.add_parser("collect", help="measure and export a workload grid")
+    collect.add_argument("--spec", required=True, type=Path)
+    collect.add_argument("--sizes", required=True, type=int, nargs="+")
+    collect.add_argument("--seeds", required=True, type=int, nargs="+")
+    collect.add_argument("--timeout", type=float, default=Budget.max_wall_s)
+    collect.add_argument("--cc", default="cc")
+    collect.add_argument("--db", required=True, type=Path)
+    collect.add_argument("--out", required=True, type=Path)
+    export = commands.add_parser("export", help="snapshot sessions from SQLite")
+    export.add_argument("--db", required=True, type=Path)
+    export.add_argument("--session-id", action="append")
+    export.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
+    if args.command in {"collect", "export"}:
+        try:
+            if args.out.exists() or args.out.is_symlink():
+                raise ValueError(f"output directory already exists: {args.out}")
+            if args.command == "export" and not args.db.is_file():
+                raise ValueError(f"database not found: {args.db}")
+            with open_store(args.db) as store:
+                if args.command == "collect":
+                    ids = collect_grid(store, ExperimentSpec.load(args.spec), args.sizes,
+                                       args.seeds, cc=args.cc, timeout=args.timeout)
+                else:
+                    ids = args.session_id or store.session_ids()
+                manifest = export_snapshot(store, ids, args.out)
+            print(json.dumps({"snapshot_id": manifest["snapshot_id"],
+                              "session_ids": manifest["session_ids"]}, indent=2))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            print(f"evolve: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.command == "history":
         try:
             if not args.db.is_file():
