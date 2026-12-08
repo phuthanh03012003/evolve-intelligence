@@ -6,12 +6,28 @@ import unittest
 from unittest.mock import patch
 
 from evolve import cli
+from evolve.domain import Budget, Candidate, WorkloadSpec
 
 
 class MeasurementTests(unittest.TestCase):
     def test_timer_resolution_can_produce_zero_elapsed_time(self):
-        rows = cli.parse_measurements("1,1,reference_ijk,0\n1,2,candidate_ikj,0\n", 1, 0)
-        self.assertEqual([row["runtime_ns"] for row in rows], ["0", "0"])
+        workload = WorkloadSpec(warmups=0, repeats=1)
+        trials = cli.parse_trials("1,1,reference_ijk,0\n1,2,candidate_ikj,0\n", workload)
+        self.assertEqual([trial.candidate for trial in trials],
+                         [Candidate.REFERENCE_IJK, Candidate.CANDIDATE_IKJ])
+        self.assertEqual([trial.median_ns for trial in trials], [0, 0])
+
+    def test_invalid_workload_is_rejected_before_building(self):
+        with patch.object(cli, "benchmark") as benchmark:
+            with self.assertRaises(SystemExit) as raised:
+                cli.main(["benchmark", "--size", "0"])
+            self.assertEqual(raised.exception.code, 2)
+            benchmark.assert_not_called()
+
+    def test_budget_must_cover_both_kernels(self):
+        with self.assertRaisesRegex(ValueError, "requires 2 kernel evaluations"):
+            cli.benchmark(WorkloadSpec(), Budget(max_evaluations=1),
+                          cc="cc", out=Path("unused.csv"))
 
 
 @unittest.skipUnless(shutil.which("cc"), "requires a C compiler")

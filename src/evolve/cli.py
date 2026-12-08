@@ -3,32 +3,23 @@
 import argparse
 import csv
 import hashlib
-import math
 import os
 import platform
 from pathlib import Path
 import shutil
-from statistics import median
 import subprocess
 import sys
 import tempfile
 
+from .domain import Budget, Candidate, Measurement, TrialResult, WorkloadSpec
+
 
 KERNEL_DIR = Path(__file__).with_name("kernels")
 SOURCES = ("benchmark.c", "reference.c", "candidate.c")
-VARIANTS = ("reference_ijk", "candidate_ikj")
+# The C executable emits these kernels in this order on the first pair.
+KERNELS = (Candidate.REFERENCE_IJK, Candidate.CANDIDATE_IKJ)
 COMPILE_FLAGS = ("-std=c11", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror")
 MEASUREMENT_FIELDS = ("repetition", "order", "variant", "runtime_ns")
-
-
-def bounded_int(minimum: int, maximum: int):
-    def parse(value: str) -> int:
-        result = int(value)
-        if not minimum <= result <= maximum:
-            raise argparse.ArgumentTypeError(f"expected a value from {minimum} to {maximum}")
-        return result
-
-    return parse
 
 
 def run_command(command: list[str], timeout: float, stage: str) -> str:
@@ -42,21 +33,21 @@ def run_command(command: list[str], timeout: float, stage: str) -> str:
     return result.stdout
 
 
-def parse_measurements(stdout: str, repeats: int, warmups: int) -> list[dict]:
+def parse_trials(stdout: str, workload: WorkloadSpec) -> tuple[TrialResult, ...]:
     rows = list(csv.reader(stdout.splitlines()))
-    if len(rows) != repeats * 2:
+    if len(rows) != workload.repeats * len(KERNELS):
         raise ValueError("benchmark returned an unexpected number of measurements")
 
-    measurements = []
+    measurements: dict[Candidate, list[Measurement]] = {kernel: [] for kernel in KERNELS}
     for index, row in enumerate(rows):
-        repetition, order = divmod(index, 2)
-        expected_variant = VARIANTS[(repetition + order + warmups) % 2]
-        if len(row) != 4 or row[:3] != [str(repetition + 1), str(order + 1), expected_variant]:
+        repetition, order = divmod(index, len(KERNELS))
+        kernel = KERNELS[(repetition + order + workload.warmups) % len(KERNELS)]
+        if len(row) != 4 or row[:3] != [str(repetition + 1), str(order + 1), kernel.value]:
             raise ValueError("benchmark returned an unexpected measurement sequence")
         if not row[3].isascii() or not row[3].isdigit():
             raise ValueError("benchmark returned an invalid runtime")
-        measurements.append(dict(zip(MEASUREMENT_FIELDS, row, strict=True)))
-    return measurements
+        measurements[kernel].append(Measurement(repetition + 1, order + 1, int(row[3])))
+    return tuple(TrialResult(kernel, tuple(samples)) for kernel, samples in measurements.items())
 
 
 def cpu_model() -> str:
@@ -76,7 +67,12 @@ def cpu_model() -> str:
     return platform.processor() or platform.machine()
 
 
-def write_csv(path: Path, metadata: dict, measurements: list[dict]) -> None:
+def write_csv(path: Path, metadata: dict, trials: tuple[TrialResult, ...]) -> None:
+    rows = sorted(
+        (sample.repetition, sample.order, trial.candidate.value, sample.runtime_ns)
+        for trial in trials
+        for sample in trial.measurements
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = None
     try:
@@ -86,18 +82,20 @@ def write_csv(path: Path, metadata: dict, measurements: list[dict]) -> None:
             temporary_path = Path(stream.name)
             writer = csv.DictWriter(stream, [*metadata, *MEASUREMENT_FIELDS])
             writer.writeheader()
-            for row in measurements:
-                writer.writerow({**metadata, **row})
+            for row in rows:
+                writer.writerow({**metadata, **dict(zip(MEASUREMENT_FIELDS, row, strict=True))})
         os.replace(temporary_path, path)
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
 
 
-def benchmark(args: argparse.Namespace) -> None:
-    compiler = shutil.which(args.cc)
+def benchmark(workload: WorkloadSpec, budget: Budget, *, cc: str, out: Path) -> None:
+    if len(KERNELS) > budget.max_evaluations:
+        raise ValueError(f"the comparison requires {len(KERNELS)} kernel evaluations")
+    compiler = shutil.which(cc)
     if compiler is None:
-        raise ValueError(f"C compiler not found: {args.cc}")
+        raise ValueError(f"C compiler not found: {cc}")
     compiler_version = run_command([compiler, "--version"], 5, "compiler version").partition("\n")[0]
 
     # Build from the same source snapshot that the CSV identifies.
@@ -116,17 +114,18 @@ def benchmark(args: argparse.Namespace) -> None:
             "build",
         )
         stdout = run_command(
-            [str(executable), str(args.size), str(args.seed), str(args.warmups), str(args.repeats)],
-            args.timeout,
+            [str(executable), str(workload.size), str(workload.seed),
+             str(workload.warmups), str(workload.repeats)],
+            budget.max_wall_s,
             "benchmark",
         )
 
-    measurements = parse_measurements(stdout, args.repeats, args.warmups)
+    trials = parse_trials(stdout, workload)
     metadata = {
-        "size": args.size,
-        "seed": args.seed,
-        "warmups_per_variant": args.warmups,
-        "repeats_per_variant": args.repeats,
+        "size": workload.size,
+        "seed": workload.seed,
+        "warmups_per_variant": workload.warmups,
+        "repeats_per_variant": workload.repeats,
         "status": "VALID",
         "cpu": cpu_model(),
         "machine": platform.machine(),
@@ -136,36 +135,38 @@ def benchmark(args: argparse.Namespace) -> None:
         "compiler_flags": " ".join(COMPILE_FLAGS),
         "source_sha256": source_hash.hexdigest(),
     }
-    write_csv(args.out, metadata, measurements)
-    medians = {
-        variant: median(int(row["runtime_ns"]) for row in measurements if row["variant"] == variant)
-        for variant in VARIANTS
-    }
-    for variant, duration in medians.items():
+    write_csv(out, metadata, trials)
+    medians = {trial.candidate: trial.median_ns for trial in trials}
+    for kernel, duration in medians.items():
         result = f"{duration / 1_000_000:.6f} ms" if duration else "below timer resolution"
-        print(f"{variant}: {result} median (VALID)")
+        print(f"{kernel.value}: {result} median (VALID)")
     if all(medians.values()):
-        ratio = medians["reference_ijk"] / medians["candidate_ikj"]
+        ratio = medians[Candidate.REFERENCE_IJK] / medians[Candidate.CANDIDATE_IKJ]
         print(f"Reference/candidate runtime ratio: {ratio:.3f}x")
-    print(f"Wrote {len(measurements)} timings to {args.out}")
+    print(f"Wrote {sum(len(trial.measurements) for trial in trials)} timings to {out}")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="evolve")
     commands = parser.add_subparsers(dest="command", required=True)
     matmul = commands.add_parser("benchmark", help="compare two CPU matmul kernels")
-    matmul.add_argument("--size", type=bounded_int(1, 2048), default=256)
-    matmul.add_argument("--seed", type=bounded_int(0, 2**32 - 1), default=42)
-    matmul.add_argument("--warmups", type=bounded_int(0, 100), default=2)
-    matmul.add_argument("--repeats", type=bounded_int(1, 100), default=7)
+    matmul.add_argument("--size", type=int, default=WorkloadSpec.size)
+    matmul.add_argument("--seed", type=int, default=WorkloadSpec.seed)
+    matmul.add_argument("--warmups", type=int, default=WorkloadSpec.warmups)
+    matmul.add_argument("--repeats", type=int, default=WorkloadSpec.repeats)
     matmul.add_argument("--cc", default="cc", help="C compiler executable")
-    matmul.add_argument("--timeout", type=float, default=30, help="benchmark timeout in seconds")
+    matmul.add_argument("--timeout", type=float, default=Budget.max_wall_s,
+                        help="benchmark timeout in seconds")
     matmul.add_argument("--out", type=Path, default=Path("artifacts/matmul.csv"))
     args = parser.parse_args(argv)
-    if not math.isfinite(args.timeout) or args.timeout <= 0:
-        parser.error("--timeout must be a finite positive number")
     try:
-        benchmark(args)
+        workload = WorkloadSpec(size=args.size, seed=args.seed, warmups=args.warmups,
+                                repeats=args.repeats)
+        budget = Budget(max_wall_s=args.timeout)
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
+        benchmark(workload, budget, cc=args.cc, out=args.out)
     except (OSError, ValueError) as exc:
         print(f"evolve: {exc}", file=sys.stderr)
         return 1
